@@ -13,6 +13,9 @@ fn main() {
         .expect("DLSS_SDK environment variable not set. Consult the dlss_wgpu readme.");
     let vulkan_sdk = env::var("VULKAN_SDK").expect("VULKAN_SDK environment variable not set");
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    // bindgen's rerun-if-changed output disables Cargo's default rerun-on-any-change, so list the SDK paths too
+    println!("cargo:rerun-if-env-changed=DLSS_SDK");
+    println!("cargo:rerun-if-env-changed=VULKAN_SDK");
 
     // Determine platform info
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap();
@@ -34,10 +37,18 @@ fn main() {
     }
     println!("cargo:rustc-link-search=native={lib_dir}");
     if target_os == "windows" {
-        #[cfg(not(target_feature = "crt-static"))]
-        println!("cargo:rustc-link-lib=static=nvsdk_ngx_d");
-        #[cfg(target_feature = "crt-static")]
-        println!("cargo:rustc-link-lib=static=nvsdk_ngx_s");
+        // Match the target's CRT. A cfg!(target_feature) here would describe the build script, not the target.
+        let crt_static = env::var("CARGO_CFG_TARGET_FEATURE")
+            .is_ok_and(|features| features.split(',').any(|feature| feature == "crt-static"));
+        let ngx_lib = if crt_static {
+            "nvsdk_ngx_s"
+        } else {
+            "nvsdk_ngx_d"
+        };
+        println!("cargo:rustc-link-lib=static={ngx_lib}");
+        // System libraries NGX imports from (registry and window APIs)
+        println!("cargo:rustc-link-lib=dylib=advapi32");
+        println!("cargo:rustc-link-lib=dylib=user32");
     } else {
         println!("cargo:rustc-link-lib=static=nvsdk_ngx");
         println!("cargo:rustc-link-lib=dylib=stdc++");
@@ -45,10 +56,13 @@ fn main() {
     }
 
     // Generate rust bindings
-    #[cfg(not(target_os = "windows"))]
-    let vulkan_sdk_include = "include";
-    #[cfg(target_os = "windows")]
-    let vulkan_sdk_include = "Include";
+    // The Windows Vulkan SDK uses "Include", the Linux one "include". Check the SDK on disk rather than
+    // the host or target OS, since a cross build may point VULKAN_SDK at either.
+    let vulkan_sdk_include = if Path::new(&format!("{vulkan_sdk}/Include")).is_dir() {
+        "Include"
+    } else {
+        "include"
+    };
     bindgen::Builder::default()
         .header(format!("{}/src/wrapper.h", env!("CARGO_MANIFEST_DIR")))
         .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))

@@ -1,4 +1,4 @@
-use crate::{DlssSdk, nvsdk_ngx::*};
+use crate::{DlssSdk, nvsdk_ngx::*, sdk::FeatureHandle};
 use std::{
     iter, ptr,
     sync::{Arc, Mutex},
@@ -13,8 +13,7 @@ pub struct DlssRayReconstruction {
     upscaled_resolution: [u32; 2],
     render_resolution: [u32; 2],
     device: Device,
-    sdk: Arc<Mutex<DlssSdk>>,
-    feature: *mut NVSDK_NGX_Handle,
+    feature: Arc<FeatureHandle>,
 }
 
 impl DlssRayReconstruction {
@@ -113,13 +112,17 @@ impl DlssRayReconstruction {
             })?
         }
 
+        let feature = FeatureHandle::new(feature, Arc::clone(&sdk));
+        feature.keep_alive_until_done(&command_encoder);
+
+        // Submitting can run wgpu callbacks that release other features, which lock the SDK
+        drop(locked_sdk);
         queue.submit([command_encoder.finish()]);
 
         Ok(Self {
             upscaled_resolution,
             render_resolution: optimal_render_resolution,
             device: device.clone(),
-            sdk: Arc::clone(&sdk),
             feature,
         })
     }
@@ -142,7 +145,7 @@ impl DlssRayReconstruction {
     ) -> Result<CommandBuffer, DlssError> {
         render_parameters.validate()?;
 
-        let sdk = self.sdk.lock().unwrap();
+        let sdk = self.feature.sdk().lock().unwrap();
 
         let partial_texture_size = render_parameters
             .partial_texture_size
@@ -357,12 +360,17 @@ impl DlssRayReconstruction {
             dlss_command_encoder.as_hal_mut::<Vulkan, _, _>(|command_encoder| {
                 check_ngx_result(NGX_VULKAN_EVALUATE_DLSSD_EXT(
                     command_encoder.unwrap().raw_handle(),
-                    self.feature,
+                    self.feature.raw(),
                     sdk.parameters,
                     &mut eval_params,
                 ))
             })?;
+            mark_dlss_output_initialized(render_parameters.dlss_output, self.upscaled_resolution);
+            if let Some(dlss_output_alpha) = render_parameters.dlss_output_alpha {
+                mark_dlss_output_initialized(dlss_output_alpha, self.upscaled_resolution);
+            }
         }
+        self.feature.keep_alive_until_done(&dlss_command_encoder);
         Ok(dlss_command_encoder.finish())
     }
 
@@ -370,7 +378,8 @@ impl DlssRayReconstruction {
     pub fn suggested_jitter(&self, frame_number: u32, render_resolution: [u32; 2]) -> [f32; 2] {
         let ratio = self.upscaled_resolution[0] as f32 / render_resolution[0] as f32;
         let phase_count = ((8.0 * ratio * ratio) as u32).max(32);
-        let i = frame_number % phase_count;
+        // Start the Halton sequence at 1: index 0 is 0 in every base, which would put a sample on the pixel corner
+        let i = frame_number % phase_count + 1;
 
         [halton_sequence(i, 2) - 0.5, halton_sequence(i, 3) - 0.5]
     }
@@ -388,21 +397,6 @@ impl DlssRayReconstruction {
     /// The resolution the camera should render at, pre-upscaling.
     pub fn render_resolution(&self) -> [u32; 2] {
         self.render_resolution
-    }
-}
-
-impl Drop for DlssRayReconstruction {
-    fn drop(&mut self) {
-        unsafe {
-            let hal_device = self.device.as_hal::<Vulkan>().unwrap();
-            hal_device
-                .raw_device()
-                .device_wait_idle()
-                .expect("Failed to wait for idle device when destroying DlssRayReconstruction");
-
-            check_ngx_result(NVSDK_NGX_VULKAN_ReleaseFeature(self.feature))
-                .expect("Failed to destroy DlssRayReconstruction feature");
-        }
     }
 }
 

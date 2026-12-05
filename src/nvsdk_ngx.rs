@@ -22,7 +22,7 @@ type VkPhysicalDevice = ash::vk::PhysicalDevice;
 use ash::vk::{
     ImageAspectFlags, ImageSubresourceRange, REMAINING_ARRAY_LAYERS, REMAINING_MIP_LEVELS,
 };
-use wgpu::{Adapter, TextureUsages, TextureView, wgc::api::Vulkan};
+use wgpu::{Adapter, Device, PollType, TextureUsages, TextureView, wgc::api::Vulkan};
 
 /// How much DLSS should upscale by.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Debug)]
@@ -245,6 +245,39 @@ pub fn texture_to_ngx(texture_view: &TextureView, adapter: &Adapter) -> NVSDK_NG
             texture.usage().contains(TextureUsages::STORAGE_BINDING),
         )
     }
+}
+
+/// Tells wgpu that DLSS wrote every texel of an output texture.
+///
+/// DLSS writes its outputs through raw Vulkan commands that wgpu doesn't track. Without this, wgpu still
+/// considers a texture that only DLSS has written to be uninitialized, and zero-clears it before its next use.
+///
+/// The texture is only marked when DLSS covers all of it: one mip level, one array layer, and exactly
+/// `upscaled_resolution` in size. Otherwise wgpu keeps tracking it as before.
+///
+/// # Safety
+///
+/// The command buffer that writes `texture_view` must be submitted before any later use of the texture.
+pub unsafe fn mark_dlss_output_initialized(
+    texture_view: &TextureView,
+    upscaled_resolution: [u32; 2],
+) {
+    let texture = texture_view.texture();
+    if [texture.width(), texture.height()] == upscaled_resolution
+        && texture.mip_level_count() == 1
+        && texture.depth_or_array_layers() == 1
+    {
+        unsafe { texture.mark_externally_initialized() };
+    }
+}
+
+/// Waits until the GPU has finished all work submitted to `device`'s queue, before the DLSS SDK is shut down.
+///
+/// This goes through wgpu rather than calling `vkDeviceWaitIdle` directly: `vkDeviceWaitIdle` requires every
+/// queue of the device to be externally synchronized, so it would race with wgpu submitting from another thread.
+pub fn wait_for_submitted_work(device: &Device) {
+    // A lost device has no work left to wait for, and dropping must not panic, so ignore errors.
+    let _ = device.poll(PollType::wait_indefinitely());
 }
 
 pub fn halton_sequence(mut index: u32, base: u32) -> f32 {

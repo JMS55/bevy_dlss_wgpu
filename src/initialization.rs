@@ -1,5 +1,8 @@
 use crate::{feature_info::with_feature_info, nvsdk_ngx::*};
-use ash::{Entry, vk::PhysicalDevice};
+use ash::{
+    Entry,
+    vk::{PhysicalDevice, PhysicalDeviceBufferDeviceAddressFeatures, PhysicalDeviceFeatures2},
+};
 use std::{ffi::CStr, ptr, slice};
 use uuid::Uuid;
 use wgpu::{
@@ -118,6 +121,13 @@ pub fn register_device_extensions(
     let raw_physical_device = raw_adapter.raw_physical_device();
     let mut result = Ok(());
 
+    // wgpu decides which feature structs to chain from the extensions it enabled for itself, before this
+    // callback runs. It only enables bufferDeviceAddress when it already wanted the extension (for ray tracing).
+    let wgpu_enables_buffer_device_address = args
+        .extensions
+        .contains(&ash::khr::buffer_device_address::NAME);
+    let extension_count = args.extensions.len();
+
     match required_device_extensions(
         project_id,
         NVSDK_NGX_Feature_NVSDK_NGX_Feature_SuperSampling,
@@ -141,7 +151,33 @@ pub fn register_device_extensions(
         Ok((_, false)) => feature_support.ray_reconstruction_supported = false,
         Err(err) => result = Err(err),
     };
+
+    // NGX only reports the device extensions it needs, not the device features. It uses buffer device
+    // addresses, which (core since Vulkan 1.2) also need the bufferDeviceAddress feature enabled.
+    let dlss_enabled = args.extensions.len() > extension_count;
+    if dlss_enabled
+        && !wgpu_enables_buffer_device_address
+        && supports_buffer_device_address(raw_instance, raw_physical_device)
+    {
+        // The pNext chain must outlive this callback, and nothing hands us storage for it, so leak the
+        // 32-byte struct once per created device.
+        let features = Box::leak(Box::new(
+            PhysicalDeviceBufferDeviceAddressFeatures::default().buffer_device_address(true),
+        ));
+        *args.create_info = std::mem::take(args.create_info).push_next(features);
+    }
+
     result
+}
+
+fn supports_buffer_device_address(
+    raw_instance: &ash::Instance,
+    raw_physical_device: PhysicalDevice,
+) -> bool {
+    let mut buffer_device_address = PhysicalDeviceBufferDeviceAddressFeatures::default();
+    let mut features = PhysicalDeviceFeatures2::default().push_next(&mut buffer_device_address);
+    unsafe { raw_instance.get_physical_device_features2(raw_physical_device, &mut features) };
+    buffer_device_address.buffer_device_address == ash::vk::TRUE
 }
 
 fn required_instance_extensions(

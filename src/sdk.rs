@@ -1,13 +1,18 @@
 use crate::{feature_info::with_feature_info, nvsdk_ngx::*};
 use std::{
     ptr,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, PoisonError},
     thread,
 };
 use uuid::Uuid;
-use wgpu::{Device, hal::api::Vulkan};
+use wgpu::{CommandEncoder, Device, hal::api::Vulkan};
 
 /// Application-wide DLSS object.
+///
+/// DLSS feature objects lock this mutex for every NGX call, including when they are released. A feature is
+/// released when the GPU finishes its last command buffer, from inside a wgpu callback on whichever thread
+/// next calls [`wgpu::Queue::submit`] or [`wgpu::Device::poll`]. Don't hold the lock while submitting,
+/// polling, or dropping a DLSS feature object, or that thread will deadlock.
 pub struct DlssSdk {
     pub(crate) parameters: *mut NVSDK_NGX_Parameter,
     pub(crate) device: Device,
@@ -94,12 +99,9 @@ fn check_for_updates(project_id: Uuid) {
 
 impl Drop for DlssSdk {
     fn drop(&mut self) {
+        wait_for_submitted_work(&self.device);
         unsafe {
             let hal_device = self.device.as_hal::<Vulkan>().unwrap();
-            hal_device
-                .raw_device()
-                .device_wait_idle()
-                .expect("Failed to wait for idle device when destroying DlssSdk");
 
             check_ngx_result(NVSDK_NGX_VULKAN_DestroyParameters(self.parameters))
                 .expect("Failed to destroy DlssSdk parameters");
@@ -111,3 +113,48 @@ impl Drop for DlssSdk {
 
 unsafe impl Send for DlssSdk {}
 unsafe impl Sync for DlssSdk {}
+
+/// An NGX feature (one DLSS Super Resolution or Ray Reconstruction instance), released when the last
+/// reference is dropped.
+///
+/// The DLSS object holds one reference. Every command buffer that uses the feature holds another until the
+/// GPU has finished executing it, or until the command buffer is dropped without being submitted. The feature
+/// is therefore never released while the GPU may still use it, and dropping the DLSS object never stalls.
+pub struct FeatureHandle {
+    feature: *mut NVSDK_NGX_Handle,
+    sdk: Arc<Mutex<DlssSdk>>,
+}
+
+impl FeatureHandle {
+    pub fn new(feature: *mut NVSDK_NGX_Handle, sdk: Arc<Mutex<DlssSdk>>) -> Arc<Self> {
+        Arc::new(Self { feature, sdk })
+    }
+
+    pub fn raw(&self) -> *mut NVSDK_NGX_Handle {
+        self.feature
+    }
+
+    pub fn sdk(&self) -> &Arc<Mutex<DlssSdk>> {
+        &self.sdk
+    }
+
+    /// Keeps the feature alive until the GPU has finished the work recorded in `command_encoder`.
+    pub fn keep_alive_until_done(self: &Arc<Self>, command_encoder: &CommandEncoder) {
+        let feature = Arc::clone(self);
+        command_encoder.on_submitted_work_done(move || drop(feature));
+    }
+}
+
+impl Drop for FeatureHandle {
+    fn drop(&mut self) {
+        // NGX is not thread safe, so serialize with the other NGX calls, which all happen under the SDK lock
+        let _sdk = self.sdk.lock().unwrap_or_else(PoisonError::into_inner);
+        // This usually runs inside a wgpu callback, where panicking would unwind through wgpu. A failed release
+        // (e.g. after device loss) leaves nothing to clean up, so ignore the result.
+        let _ = check_ngx_result(unsafe { NVSDK_NGX_VULKAN_ReleaseFeature(self.feature) });
+    }
+}
+
+// SAFETY: the raw feature handle is only used under the SDK lock
+unsafe impl Send for FeatureHandle {}
+unsafe impl Sync for FeatureHandle {}
