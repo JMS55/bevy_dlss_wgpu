@@ -1,7 +1,10 @@
 use crate::{feature_info::with_feature_info, nvsdk_ngx::*};
 use ash::{
     Entry,
-    vk::{PhysicalDevice, PhysicalDeviceBufferDeviceAddressFeatures, PhysicalDeviceFeatures2},
+    vk::{
+        PhysicalDevice, PhysicalDeviceBufferDeviceAddressFeatures,
+        PhysicalDeviceBufferDeviceAddressFeaturesEXT, PhysicalDeviceFeatures2,
+    },
 };
 use std::{ffi::CStr, ptr, slice};
 use uuid::Uuid;
@@ -57,7 +60,7 @@ pub fn register_instance_extensions(
         NVSDK_NGX_Feature_NVSDK_NGX_Feature_SuperSampling,
         args.entry,
     ) {
-        Ok((extensions, true)) => args.extensions.extend(extensions),
+        Ok((extensions, true)) => add_extensions(args.extensions, extensions),
         Ok((_, false)) => feature_support.super_resolution_supported = false,
         Err(err) => result = Err(err),
     };
@@ -66,7 +69,7 @@ pub fn register_instance_extensions(
         NVSDK_NGX_Feature_NVSDK_NGX_Feature_RayReconstruction,
         args.entry,
     ) {
-        Ok((extensions, true)) => args.extensions.extend(extensions),
+        Ok((extensions, true)) => add_extensions(args.extensions, extensions),
         Ok((_, false)) => feature_support.ray_reconstruction_supported = false,
         Err(err) => result = Err(err),
     };
@@ -121,11 +124,6 @@ pub fn register_device_extensions(
     let raw_physical_device = raw_adapter.raw_physical_device();
     let mut result = Ok(());
 
-    // wgpu decides which feature structs to chain from the extensions it enabled for itself, before this
-    // callback runs. It only enables bufferDeviceAddress when it already wanted the extension (for ray tracing).
-    let wgpu_enables_buffer_device_address = args
-        .extensions
-        .contains(&ash::khr::buffer_device_address::NAME);
     let extension_count = args.extensions.len();
 
     match required_device_extensions(
@@ -135,7 +133,7 @@ pub fn register_device_extensions(
         raw_instance.handle(),
         raw_physical_device,
     ) {
-        Ok((extensions, true)) => args.extensions.extend(extensions),
+        Ok((extensions, true)) => add_extensions(args.extensions, extensions),
         Ok((_, false)) => feature_support.super_resolution_supported = false,
         Err(err) => result = Err(err),
     };
@@ -147,37 +145,65 @@ pub fn register_device_extensions(
         raw_instance.handle(),
         raw_physical_device,
     ) {
-        Ok((extensions, true)) => args.extensions.extend(extensions),
+        Ok((extensions, true)) => add_extensions(args.extensions, extensions),
         Ok((_, false)) => feature_support.ray_reconstruction_supported = false,
         Err(err) => result = Err(err),
     };
 
-    // NGX only reports the device extensions it needs, not the device features. It uses buffer device
-    // addresses, which (core since Vulkan 1.2) also need the bufferDeviceAddress feature enabled.
-    let dlss_enabled = args.extensions.len() > extension_count;
-    if dlss_enabled
-        && !wgpu_enables_buffer_device_address
-        && supports_buffer_device_address(raw_instance, raw_physical_device)
-    {
-        // The pNext chain must outlive this callback, and nothing hands us storage for it, so leak the
-        // 32-byte struct once per created device.
-        let features = Box::leak(Box::new(
-            PhysicalDeviceBufferDeviceAddressFeatures::default().buffer_device_address(true),
-        ));
-        *args.create_info = std::mem::take(args.create_info).push_next(features);
+    // NGX only reports the device extensions it needs, not the matching device features, and wgpu picks its
+    // feature structs from its own extensions before this callback runs. Enabling a buffer device address
+    // extension doesn't enable the bufferDeviceAddress feature, so do it here for whichever variant NGX added.
+    // If the extension was already in the list, whoever added it (e.g. wgpu, for ray tracing) owns the feature.
+    let added_by_ngx = &args.extensions[extension_count..];
+    if added_by_ngx.contains(&ash::khr::buffer_device_address::NAME) {
+        let mut supported = PhysicalDeviceBufferDeviceAddressFeatures::default();
+        query_features(raw_instance, raw_physical_device, &mut supported);
+        if supported.buffer_device_address == ash::vk::TRUE {
+            chain_device_features(
+                args,
+                PhysicalDeviceBufferDeviceAddressFeatures::default().buffer_device_address(true),
+            );
+        }
+    } else if added_by_ngx.contains(&ash::ext::buffer_device_address::NAME) {
+        let mut supported = PhysicalDeviceBufferDeviceAddressFeaturesEXT::default();
+        query_features(raw_instance, raw_physical_device, &mut supported);
+        if supported.buffer_device_address == ash::vk::TRUE {
+            chain_device_features(
+                args,
+                PhysicalDeviceBufferDeviceAddressFeaturesEXT::default().buffer_device_address(true),
+            );
+        }
     }
 
     result
 }
 
-fn supports_buffer_device_address(
+/// Adds extensions that aren't already in the list (SR and RR request the same ones).
+fn add_extensions(list: &mut Vec<&'static CStr>, extensions: impl Iterator<Item = &'static CStr>) {
+    for extension in extensions {
+        if !list.contains(&extension) {
+            list.push(extension);
+        }
+    }
+}
+
+fn query_features<T: ash::vk::ExtendsPhysicalDeviceFeatures2>(
     raw_instance: &ash::Instance,
     raw_physical_device: PhysicalDevice,
-) -> bool {
-    let mut buffer_device_address = PhysicalDeviceBufferDeviceAddressFeatures::default();
-    let mut features = PhysicalDeviceFeatures2::default().push_next(&mut buffer_device_address);
-    unsafe { raw_instance.get_physical_device_features2(raw_physical_device, &mut features) };
-    buffer_device_address.buffer_device_address == ash::vk::TRUE
+    features: &mut T,
+) {
+    let mut features2 = PhysicalDeviceFeatures2::default().push_next(features);
+    unsafe { raw_instance.get_physical_device_features2(raw_physical_device, &mut features2) };
+}
+
+fn chain_device_features<T: ash::vk::ExtendsDeviceCreateInfo + 'static>(
+    args: &mut CreateDeviceCallbackArgs,
+    features: T,
+) {
+    // The pNext chain must outlive this callback, and nothing hands us storage for it, so leak the small
+    // struct once per created device.
+    let features = Box::leak(Box::new(features));
+    *args.create_info = std::mem::take(args.create_info).push_next(features);
 }
 
 fn required_instance_extensions(

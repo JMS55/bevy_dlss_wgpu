@@ -12,6 +12,7 @@ use wgpu::{
 pub struct DlssRayReconstruction {
     upscaled_resolution: [u32; 2],
     render_resolution: [u32; 2],
+    feature_flags: DlssFeatureFlags,
     device: Device,
     feature: Arc<FeatureHandle>,
 }
@@ -38,7 +39,8 @@ impl DlssRayReconstruction {
             return Err(DlssError::UnsupportedParameter);
         }
 
-        let locked_sdk = sdk.lock().unwrap();
+        let mut locked_sdk = sdk.lock().unwrap();
+        locked_sdk.release_pending_features();
 
         let perf_quality_value = perf_quality_mode.as_perf_quality_value(upscaled_resolution);
 
@@ -112,8 +114,8 @@ impl DlssRayReconstruction {
             })?
         }
 
-        let feature = FeatureHandle::new(feature, Arc::clone(&sdk));
-        feature.keep_alive_until_done(&command_encoder);
+        let feature = FeatureHandle::new(feature, Arc::clone(&sdk), &locked_sdk);
+        feature.keep_alive_until_done(&command_encoder, Vec::new());
 
         // Submitting can run wgpu callbacks that release other features, which lock the SDK
         drop(locked_sdk);
@@ -122,6 +124,7 @@ impl DlssRayReconstruction {
         Ok(Self {
             upscaled_resolution,
             render_resolution: optimal_render_resolution,
+            feature_flags,
             device: device.clone(),
             feature,
         })
@@ -136,7 +139,9 @@ impl DlssRayReconstruction {
     /// queue.submit([my_command_encoder.finish(), dlss_command_buffer]);
     /// ```
     ///
-    /// Failing to follow these rules is undefined behavior.
+    /// Failing to follow these rules is undefined behavior. In particular, the output textures are marked as
+    /// initialized when this is called, so if the returned command buffer is never submitted, their contents
+    /// are undefined rather than zero.
     pub fn render(
         &mut self,
         render_parameters: DlssRayReconstructionRenderParameters,
@@ -145,7 +150,8 @@ impl DlssRayReconstruction {
     ) -> Result<CommandBuffer, DlssError> {
         render_parameters.validate()?;
 
-        let sdk = self.feature.sdk().lock().unwrap();
+        let mut sdk = self.feature.sdk().lock().unwrap();
+        sdk.release_pending_features();
 
         let partial_texture_size = render_parameters
             .partial_texture_size
@@ -366,11 +372,17 @@ impl DlssRayReconstruction {
                 ))
             })?;
             mark_dlss_output_initialized(render_parameters.dlss_output, self.upscaled_resolution);
-            if let Some(dlss_output_alpha) = render_parameters.dlss_output_alpha {
+            // DLSS only writes the separate alpha output when alpha upscaling is enabled
+            if let Some(dlss_output_alpha) = render_parameters.dlss_output_alpha
+                && self
+                    .feature_flags
+                    .contains(DlssFeatureFlags::AlphaUpscaling)
+            {
                 mark_dlss_output_initialized(dlss_output_alpha, self.upscaled_resolution);
             }
         }
-        self.feature.keep_alive_until_done(&dlss_command_encoder);
+        self.feature
+            .keep_alive_until_done(&dlss_command_encoder, render_parameters.texture_views());
         Ok(dlss_command_encoder.finish())
     }
 
@@ -582,5 +594,50 @@ impl<'a> DlssRayReconstructionRenderParameters<'a> {
         ]
         .into_iter()
         .flatten()
+    }
+
+    /// Every texture view NGX accesses, to keep alive until the GPU is done with them.
+    fn texture_views(&self) -> Vec<TextureView> {
+        [
+            Some(self.diffuse_albedo),
+            Some(self.specular_albedo),
+            Some(self.normals),
+            self.roughness,
+            Some(self.color),
+            Some(self.depth),
+            Some(self.motion_vectors),
+            Some(match &self.specular_guide {
+                DlssRayReconstructionSpecularGuide::SpecularMotionVectors(view) => *view,
+                DlssRayReconstructionSpecularGuide::SpecularHitDistance {
+                    texture_view, ..
+                } => *texture_view,
+            }),
+            match &self.transparency_overlay {
+                Some(DlssRayReconstructionTransparencyOverlay::Premultiplied(layer)) => {
+                    Some(*layer)
+                }
+                Some(DlssRayReconstructionTransparencyOverlay::Separate { color, .. }) => {
+                    Some(*color)
+                }
+                None => None,
+            },
+            match &self.transparency_overlay {
+                Some(DlssRayReconstructionTransparencyOverlay::Separate { opacity, .. }) => {
+                    Some(*opacity)
+                }
+                _ => None,
+            },
+            self.color_before_transparency,
+            self.screen_space_subsurface_scattering_guide,
+            self.depth_of_field_guide,
+            self.responsivity_mask,
+            self.alpha,
+            Some(self.dlss_output),
+            self.dlss_output_alpha,
+        ]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect()
     }
 }

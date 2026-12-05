@@ -22,7 +22,7 @@ type VkPhysicalDevice = ash::vk::PhysicalDevice;
 use ash::vk::{
     ImageAspectFlags, ImageSubresourceRange, REMAINING_ARRAY_LAYERS, REMAINING_MIP_LEVELS,
 };
-use wgpu::{Adapter, Device, PollType, TextureUsages, TextureView, wgc::api::Vulkan};
+use wgpu::{Adapter, TextureUsages, TextureView, wgc::api::Vulkan};
 
 /// How much DLSS should upscale by.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Debug)]
@@ -269,15 +269,6 @@ pub unsafe fn mark_dlss_output_initialized(
     {
         unsafe { texture.mark_externally_initialized() };
     }
-}
-
-/// Waits until the GPU has finished all work submitted to `device`'s queue, before the DLSS SDK is shut down.
-///
-/// This goes through wgpu rather than calling `vkDeviceWaitIdle` directly: `vkDeviceWaitIdle` requires every
-/// queue of the device to be externally synchronized, so it would race with wgpu submitting from another thread.
-pub fn wait_for_submitted_work(device: &Device) {
-    // A lost device has no work left to wait for, and dropping must not panic, so ignore errors.
-    let _ = device.poll(PollType::wait_indefinitely());
 }
 
 pub fn halton_sequence(mut index: u32, base: u32) -> f32 {

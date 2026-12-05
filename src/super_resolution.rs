@@ -34,7 +34,8 @@ impl DlssSuperResolution {
         device: &Device,
         queue: &Queue,
     ) -> Result<Self, DlssError> {
-        let locked_sdk = sdk.lock().unwrap();
+        let mut locked_sdk = sdk.lock().unwrap();
+        locked_sdk.release_pending_features();
 
         let perf_quality_value = perf_quality_mode.as_perf_quality_value(upscaled_resolution);
 
@@ -93,8 +94,8 @@ impl DlssSuperResolution {
             })?
         }
 
-        let feature = FeatureHandle::new(feature, Arc::clone(&sdk));
-        feature.keep_alive_until_done(&command_encoder);
+        let feature = FeatureHandle::new(feature, Arc::clone(&sdk), &locked_sdk);
+        feature.keep_alive_until_done(&command_encoder, Vec::new());
 
         // Submitting can run wgpu callbacks that release other features, which lock the SDK
         drop(locked_sdk);
@@ -119,7 +120,9 @@ impl DlssSuperResolution {
     /// queue.submit([my_command_encoder.finish(), dlss_command_buffer]);
     /// ```
     ///
-    /// Failing to follow these rules is undefined behavior.
+    /// Failing to follow these rules is undefined behavior. In particular, the output textures are marked as
+    /// initialized when this is called, so if the returned command buffer is never submitted, their contents
+    /// are undefined rather than zero.
     pub fn render(
         &mut self,
         render_parameters: DlssSuperResolutionRenderParameters,
@@ -128,7 +131,8 @@ impl DlssSuperResolution {
     ) -> Result<CommandBuffer, DlssError> {
         render_parameters.validate()?;
 
-        let sdk = self.feature.sdk().lock().unwrap();
+        let mut sdk = self.feature.sdk().lock().unwrap();
+        sdk.release_pending_features();
 
         let partial_texture_size = render_parameters
             .partial_texture_size
@@ -218,7 +222,8 @@ impl DlssSuperResolution {
             })?;
             mark_dlss_output_initialized(render_parameters.dlss_output, self.upscaled_resolution);
         }
-        self.feature.keep_alive_until_done(&dlss_command_encoder);
+        self.feature
+            .keep_alive_until_done(&dlss_command_encoder, render_parameters.texture_views());
         Ok(dlss_command_encoder.finish())
     }
 
@@ -328,5 +333,24 @@ impl<'a> DlssSuperResolutionRenderParameters<'a> {
         ]
         .into_iter()
         .flatten()
+    }
+
+    /// Every texture view NGX accesses, to keep alive until the GPU is done with them.
+    fn texture_views(&self) -> Vec<TextureView> {
+        [
+            Some(self.color),
+            Some(self.depth),
+            Some(self.motion_vectors),
+            match &self.exposure {
+                DlssSuperResolutionExposure::Manual { exposure, .. } => Some(*exposure),
+                DlssSuperResolutionExposure::Automatic => None,
+            },
+            self.bias,
+            Some(self.dlss_output),
+        ]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect()
     }
 }
